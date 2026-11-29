@@ -82,6 +82,15 @@ class MainActivity : AppCompatActivity() {
         webView.settings.javaScriptCanOpenWindowsAutomatically = false
 
         webView.webViewClient = object : WebViewClient() {
+            // Inject a WebUSB-compatible shim backed by Android's UsbManager (WebView has no WebUSB).
+            override fun onPageFinished(view: WebView, url: String?) {
+                super.onPageFinished(view, url)
+                try {
+                    val js = assets.open("otg_shim.js").bufferedReader().readText()
+                    view.evaluateJavascript(js, null)
+                } catch (_: Exception) {}
+            }
+
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 return assetLoader.shouldInterceptRequest(request.url)
             }
@@ -140,6 +149,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class AndroidOtgRootBridge {
+        private val usbSession = UsbOtgSession(usbManager)
+
+        @JavascriptInterface fun usbListStorage(): String = usbSession.listStorage()
+        @JavascriptInterface fun usbOpen(deviceName: String): String = usbSession.open(deviceName)
+        @JavascriptInterface fun usbBulkIn(len: Int): String = usbSession.bulkIn(len)
+        @JavascriptInterface fun usbBulkOut(b64: String): String = usbSession.bulkOut(b64)
+        @JavascriptInterface fun usbClose() { usbSession.close() }
+
         private fun isSafeExternalBlock(path: String): Boolean {
             return path.matches(Regex("^/dev/block/(sd[b-z][0-9]*|mmcblk[1-9][0-9]*(p[0-9]+)?)$"))
         }
