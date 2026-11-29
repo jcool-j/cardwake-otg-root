@@ -1,0 +1,278 @@
+name: otg-fix-build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/android-otg-usbmanager
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add Android UsbManager OTG support
+        run: |
+          mkdir -p app/src/main/java/com/cardwake/otgroot app/src/main/assets
+          cat > app/src/main/java/com/cardwake/otgroot/OtgUsb.kt <<'KT_EOF'
+          package com.cardwake.otgroot
+
+          import android.hardware.usb.UsbConstants
+          import android.hardware.usb.UsbDevice
+          import android.hardware.usb.UsbDeviceConnection
+          import android.hardware.usb.UsbEndpoint
+          import android.hardware.usb.UsbInterface
+          import android.hardware.usb.UsbManager
+          import android.util.Base64
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          /**
+           * Standard Android OTG access (UsbManager + UsbDeviceConnection), no root needed.
+           * Exposes raw bulk transfers on a USB Mass Storage (Bulk-Only, SCSI) interface;
+           * the web UI's existing SCSI driver runs on top of this via a WebUSB-compatible shim.
+           */
+          class UsbOtgSession(private val usbManager: UsbManager) {
+              private var conn: UsbDeviceConnection? = null
+              private var iface: UsbInterface? = null
+              private var epIn: UsbEndpoint? = null
+              private var epOut: UsbEndpoint? = null
+
+              private val chunk = 16384
+              private val timeoutMs = 5000
+
+              private fun err(msg: String): String = JSONObject().put("ok", false).put("error", msg).toString()
+
+              private data class Msc(val itf: UsbInterface, val ein: UsbEndpoint, val eout: UsbEndpoint)
+
+              private fun findMsc(dev: UsbDevice): Msc? {
+                  for (i in 0 until dev.interfaceCount) {
+                      val itf = dev.getInterface(i)
+                      if (itf.interfaceClass == 8 && itf.interfaceSubclass == 6 && itf.interfaceProtocol == 80) {
+                          var ein: UsbEndpoint? = null
+                          var eout: UsbEndpoint? = null
+                          for (e in 0 until itf.endpointCount) {
+                              val ep = itf.getEndpoint(e)
+                              if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                                  if (ep.direction == UsbConstants.USB_DIR_IN) ein = ep else eout = ep
+                              }
+                          }
+                          if (ein != null && eout != null) return Msc(itf, ein, eout)
+                      }
+                  }
+                  return null
+              }
+
+              fun listStorage(): String {
+                  val arr = JSONArray()
+                  usbManager.deviceList.values.forEach { dev ->
+                      if (findMsc(dev) != null) {
+                          arr.put(JSONObject().apply {
+                              put("deviceName", dev.deviceName)
+                              put("vid", dev.vendorId)
+                              put("pid", dev.productId)
+                              put("hasPermission", usbManager.hasPermission(dev))
+                          })
+                      }
+                  }
+                  return arr.toString()
+              }
+
+              @Synchronized
+              fun open(deviceName: String): String {
+                  close()
+                  val dev = usbManager.deviceList[deviceName] ?: return err("USB device not found")
+                  if (!usbManager.hasPermission(dev)) return err("USB permission not granted")
+                  val msc = findMsc(dev) ?: return err("Device has no USB Mass Storage (SCSI bulk-only) interface")
+                  val c = usbManager.openDevice(dev) ?: return err("Android could not open the USB device")
+                  if (!c.claimInterface(msc.itf, true)) {
+                      c.close()
+                      return err("Could not claim the USB storage interface")
+                  }
+                  conn = c; iface = msc.itf; epIn = msc.ein; epOut = msc.eout
+                  return JSONObject().apply {
+                      put("ok", true)
+                      put("vendorId", dev.vendorId)
+                      put("productId", dev.productId)
+                      put("product", try { dev.productName } catch (_: Exception) { null } ?: "")
+                      put("manufacturer", try { dev.manufacturerName } catch (_: Exception) { null } ?: "")
+                      put("serial", try { dev.serialNumber } catch (_: Exception) { null } ?: "")
+                      put("interfaceNumber", msc.itf.id)
+                      put("epIn", msc.ein.endpointNumber)
+                      put("epOut", msc.eout.endpointNumber)
+                  }.toString()
+              }
+
+              @Synchronized
+              fun bulkIn(len: Int): String {
+                  val c = conn ?: return err("USB not open")
+                  val e = epIn ?: return err("USB not open")
+                  val n = minOf(maxOf(len, 1), chunk)
+                  val buf = ByteArray(n)
+                  val r = c.bulkTransfer(e, buf, n, timeoutMs)
+                  if (r < 0) return err("USB read failed")
+                  return JSONObject().put("ok", true).put("data", Base64.encodeToString(buf, 0, r, Base64.NO_WRAP)).toString()
+              }
+
+              @Synchronized
+              fun bulkOut(b64: String): String {
+                  val c = conn ?: return err("USB not open")
+                  val e = epOut ?: return err("USB not open")
+                  val raw = Base64.decode(b64, Base64.DEFAULT)
+                  var off = 0
+                  while (off < raw.size) {
+                      val n = minOf(chunk, raw.size - off)
+                      val r = c.bulkTransfer(e, raw, off, n, timeoutMs)
+                      if (r <= 0) return err("USB write failed")
+                      off += r
+                  }
+                  return JSONObject().put("ok", true).put("written", raw.size).toString()
+              }
+
+              @Synchronized
+              fun close() {
+                  try { iface?.let { conn?.releaseInterface(it) } } catch (_: Exception) {}
+                  try { conn?.close() } catch (_: Exception) {}
+                  conn = null; iface = null; epIn = null; epOut = null
+              }
+          }
+          KT_EOF
+          cat > app/src/main/assets/otg_shim.js <<'JS_EOF'
+          (function () {
+            var B = window.CardwakeAndroid;
+            if (!B || typeof B.usbOpen !== 'function' || window.__cwUsbShim) return;
+            window.__cwUsbShim = true;
+            var he = (document.documentElement.lang || 'he') === 'he';
+            function toB64(u8) {
+              var s = '', step = 32768;
+              for (var i = 0; i < u8.length; i += step) s += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+              return btoa(s);
+            }
+            function fromB64(b) {
+              var s = atob(b), u = new Uint8Array(s.length);
+              for (var i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+              return u;
+            }
+            function waitPermission(name) {
+              return new Promise(function (resolve) {
+                var done = false;
+                function h(ev) { if (done) return; done = true; window.removeEventListener('cardwake-otg-perm', h); resolve(ev.detail === true); }
+                window.addEventListener('cardwake-otg-perm', h);
+                setTimeout(function () { if (!done) { done = true; window.removeEventListener('cardwake-otg-perm', h); resolve(false); } }, 120000);
+                B.requestOtgPermission(name);
+              });
+            }
+            function makeDevice(info) {
+              return {
+                vendorId: info.vendorId, productId: info.productId,
+                productName: info.product || 'USB OTG Storage', manufacturerName: info.manufacturer || '', serialNumber: info.serial || '',
+                configuration: { interfaces: [{ interfaceNumber: info.interfaceNumber, alternates: [{
+                  interfaceClass: 8, interfaceSubclass: 6, interfaceProtocol: 80,
+                  endpoints: [
+                    { type: 'bulk', direction: 'in', endpointNumber: info.epIn },
+                    { type: 'bulk', direction: 'out', endpointNumber: info.epOut }
+                  ] }] }] },
+                open: async function () {}, selectConfiguration: async function () {}, claimInterface: async function () {},
+                releaseInterface: async function () {}, close: async function () { B.usbClose(); },
+                transferOut: async function (ep, data) {
+                  var u8 = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+                  var r = JSON.parse(B.usbBulkOut(toB64(u8)));
+                  if (!r.ok) throw new Error(r.error || 'USB write failed');
+                  return { status: 'ok', bytesWritten: u8.length };
+                },
+                transferIn: async function (ep, len) {
+                  var r = JSON.parse(B.usbBulkIn(len));
+                  if (!r.ok) throw new Error(r.error || 'USB read failed');
+                  var u8 = fromB64(r.data);
+                  return { status: 'ok', data: new DataView(u8.buffer, 0, u8.length) };
+                }
+              };
+            }
+            var shim = {
+              getDevices: async function () { return []; },
+              requestDevice: async function () {
+                var list = JSON.parse(B.usbListStorage());
+                if (!list.length) throw new Error(he
+                  ? 'לא זוהה התקן אחסון OTG. חבר קורא כרטיסים/כונן לכבל OTG ונסה שוב.'
+                  : 'No USB storage device detected over OTG. Plug in the reader/drive and try again.');
+                var d = list[0];
+                if (!d.hasPermission) {
+                  var ok = await waitPermission(d.deviceName);
+                  if (!ok) throw new Error(he ? 'הרשאת USB נדחתה' : 'USB permission denied');
+                }
+                var info = JSON.parse(B.usbOpen(d.deviceName));
+                if (!info.ok) throw new Error(info.error || 'USB open failed');
+                return makeDevice(info);
+              }
+            };
+            try { Object.defineProperty(navigator, 'usb', { value: shim, configurable: true }); } catch (e) {}
+          })();
+          JS_EOF
+          cat > /tmp/patch.py <<'PY_EOF'
+          import re,sys
+          p='app/src/main/java/com/cardwake/otgroot/MainActivity.kt'
+          s=open(p,encoding='utf-8').read()
+          if 'usbSession' in s: sys.exit('already patched')
+          a='    inner class AndroidOtgRootBridge {\n'
+          assert a in s
+          s=s.replace(a,a+'''        private val usbSession = UsbOtgSession(usbManager)
+
+                  @JavascriptInterface fun usbListStorage(): String = usbSession.listStorage()
+                  @JavascriptInterface fun usbOpen(deviceName: String): String = usbSession.open(deviceName)
+                  @JavascriptInterface fun usbBulkIn(len: Int): String = usbSession.bulkIn(len)
+                  @JavascriptInterface fun usbBulkOut(b64: String): String = usbSession.bulkOut(b64)
+                  @JavascriptInterface fun usbClose() { usbSession.close() }
+
+          ''',1)
+          b='        webView.webViewClient = object : WebViewClient() {\n'
+          assert b in s
+          s=s.replace(b,b+'''            // Inject a WebUSB-compatible shim backed by Android's UsbManager (WebView has no WebUSB).
+                      override fun onPageFinished(view: WebView, url: String?) {
+                          super.onPageFinished(view, url)
+                          try {
+                              val js = assets.open("otg_shim.js").bufferedReader().readText()
+                              view.evaluateJavascript(js, null)
+                          } catch (_: Exception) {}
+                      }
+
+          ''',1)
+          open(p,'w',encoding='utf-8').write(s)
+          PY_EOF
+          python3 /tmp/patch.py
+          sed -i 's/versionCode = 2/versionCode = 3/; s/versionName = "1.1.1"/versionName = "1.1.2"/' app/build.gradle.kts
+          git diff --stat
+      - name: Commit to branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "OTG: use Android UsbManager (WebView has no WebUSB); v1.1.2"
+          git push
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build debug and release APKs
+        run: |
+          gradle wrapper --gradle-version 8.7 --distribution-type bin
+          chmod +x gradlew
+          ./gradlew assembleDebug assembleRelease --no-daemon
+      - name: Zipalign and sign release APK
+        run: |
+          BT=$(ls -d "$ANDROID_HOME/build-tools/"34* | sort -V | tail -1)
+          mkdir -p /tmp/sign out
+          printf '%s' '${{ secrets.CARDWAKE_KEYSTORE_B64 }}' | base64 -d > /tmp/sign/cardwake.keystore
+          "$BT/zipalign" -p -f 4 app/build/outputs/apk/release/app-release-unsigned.apk out/cardwake-otg-root-v1.1.2-release.apk
+          "$BT/apksigner" sign --ks /tmp/sign/cardwake.keystore --ks-key-alias cardwake \
+            --ks-pass "pass:${{ secrets.CARDWAKE_KS_PASSWORD }}" --key-pass "pass:${{ secrets.CARDWAKE_KS_PASSWORD }}" \
+            --min-sdk-version 26 out/cardwake-otg-root-v1.1.2-release.apk
+          "$BT/apksigner" verify --verbose --print-certs out/cardwake-otg-root-v1.1.2-release.apk | head -8
+          cp app/build/outputs/apk/debug/app-debug.apk out/cardwake-otg-root-v1.1.2-debug.apk
+          sha256sum out/*.apk
+      - name: Publish prerelease
+        run: gh release create v1.1.2-otg-test --prerelease --target fix/android-otg-usbmanager --title "v1.1.2 OTG fix (test build)" --notes "Uses Android UsbManager for OTG storage instead of WebUSB. Not tested on a device yet." out/cardwake-otg-root-v1.1.2-release.apk out/cardwake-otg-root-v1.1.2-debug.apk
